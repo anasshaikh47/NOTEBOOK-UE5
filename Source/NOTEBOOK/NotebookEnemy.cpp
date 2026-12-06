@@ -1,7 +1,6 @@
 #include "NotebookEnemy.h"
 
 #include "Components/CapsuleComponent.h"
-#include "EngineUtils.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/GameModeBase.h"
 #include "Kismet/GameplayStatics.h"
@@ -101,16 +100,86 @@ void ANotebookEnemy::BeginPlay()
 		EnemyFlipbook->Play();
 		EnemyFlipbook->SetVisibility(true);
 	}
+
+	if (UWorld* World = GetWorld())
+	{
+		if (ANotebookGameMode* GM = World->GetAuthGameMode<ANotebookGameMode>())
+		{
+			GM->RegisterEnemy(this);
+		}
+	}
+}
+
+void ANotebookEnemy::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (ANotebookGameMode* GM = World->GetAuthGameMode<ANotebookGameMode>())
+		{
+			GM->UnregisterEnemy(this);
+		}
+	}
+	Super::EndPlay(EndPlayReason);
 }
 
 void ANotebookEnemy::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
-	if (CurrentState == EEnemyState::Dead
-		|| CurrentState == EEnemyState::Attack
-		|| CurrentState == EEnemyState::Knockdown)
+	if (CurrentState == EEnemyState::Dead)
 	{
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	ANotebookGameMode* GM = World ? World->GetAuthGameMode<ANotebookGameMode>() : nullptr;
+	const FVector SepPush = GM ? GM->ComputeSpatialSeparation(this) : FVector::ZeroVector;
+	if (!SepPush.IsNearlyZero())
+	{
+		FVector Depenetrated = GetActorLocation() + SepPush * 0.45f;
+		Depenetrated.Z = GetActorLocation().Z;
+		if (GM)
+		{
+			Depenetrated = GM->ClampToArena(Depenetrated);
+		}
+		SetActorLocation(Depenetrated, false);
+	}
+
+	if (CurrentState == EEnemyState::Attack)
+	{
+		AttackElapsed += DeltaTime;
+		constexpr float WindupTime = 0.10f;
+		constexpr float ActiveTime = 0.20f;
+		FVector DesiredVelocity = FVector::ZeroVector;
+		if (AttackElapsed < WindupTime)
+		{
+			const float Alpha = AttackElapsed / WindupTime;
+			DesiredVelocity = -AttackDirection * (48.0f * FMath::Sin(Alpha * PI));
+		}
+		else if (AttackElapsed < WindupTime + ActiveTime)
+		{
+			const float Alpha = (AttackElapsed - WindupTime) / ActiveTime;
+			const float Ease = FMath::Lerp(1.15f, 0.2f, Alpha * Alpha);
+			DesiredVelocity = AttackDirection * AttackLungeSpeed * Ease;
+		}
+		DesiredVelocity += SepPush * 2.5f;
+
+		if (UCharacterMovementComponent* Movement = GetCharacterMovement())
+		{
+			Movement->MaxFlySpeed = FMath::Max(ChaseSpeed, DesiredVelocity.Size());
+			Movement->Velocity = FMath::VInterpTo(Movement->Velocity, DesiredVelocity, DeltaTime, 16.0f);
+		}
+		return;
+	}
+
+	if (CurrentState == EEnemyState::Knockdown)
+	{
+		if (UCharacterMovementComponent* Movement = GetCharacterMovement())
+		{
+			FVector Vel = Movement->Velocity;
+			Vel.Z = 0.0f;
+			Movement->Velocity = FMath::VInterpTo(Vel, SepPush * 2.0f, DeltaTime, 5.0f);
+		}
 		return;
 	}
 
@@ -128,75 +197,98 @@ void ANotebookEnemy::Tick(float DeltaTime)
 		return;
 	}
 
-	FVector ToHero = Hero->GetActorLocation() - GetActorLocation();
+	const FVector HeroLoc = Hero->GetActorLocation();
+	FVector ToHero = HeroLoc - GetActorLocation();
 	ToHero.Z = 0.0f;
 	const float DistanceToHero = ToHero.Size();
 	const FVector Dir = ToHero.GetSafeNormal();
 	FaceDirection(Dir);
 
-	if (DistanceToHero <= AttackRange)
+	bool bHasToken = GM ? GM->HasAttackToken(this) : true;
+	if (GM && !bHasToken && !bAttackOnCooldown && DistanceToHero <= 260.0f)
 	{
-		if (!bAttackOnCooldown)
+		bHasToken = GM->TryAcquireAttackToken(this);
+	}
+
+	if (bHasToken)
+	{
+		if (DistanceToHero <= AttackRange && !bAttackOnCooldown)
 		{
 			StartAttack(Dir);
+			return;
 		}
-		else
+
+		FVector CloseDir = (Dir + SepPush.GetSafeNormal() * 0.7f);
+		CloseDir.Z = 0.0f;
+		CloseDir = CloseDir.GetSafeNormal();
+		if (CloseDir.IsNearlyZero())
 		{
-			GetCharacterMovement()->StopMovementImmediately();
-			CurrentState = EEnemyState::Idle;
-			PlayStateFlipbook(IdleFlipbook, true);
+			CloseDir = Dir;
 		}
+
+		CurrentState = EEnemyState::Chase;
+		GetCharacterMovement()->MaxFlySpeed = ChaseSpeed;
+		AddMovementInput(CloseDir, 1.0f);
+		if (!GetController())
+		{
+			SetActorLocation(GetActorLocation() + CloseDir * ChaseSpeed * DeltaTime, false);
+		}
+		PlayStateFlipbook(RunFlipbook, true);
 		return;
 	}
 
-	// Soft separation steering between living enemies so they surround instead of stacking
-	constexpr float SeparationRadius = 70.0f;
-	FVector Separation = FVector::ZeroVector;
-	if (UWorld* World = GetWorld())
-	{
-		const FVector MyLoc = GetActorLocation();
-		for (TActorIterator<ANotebookEnemy> It(World); It; ++It)
-		{
-			ANotebookEnemy* Other = *It;
-			if (!Other || Other == this || Other->CurrentState == EEnemyState::Dead)
-			{
-				continue;
-			}
+	// Hold assigned surround slot (130..220 cm around Hero) and circle slowly without crowding the hero.
+	const FVector SlotLoc = GM
+		? GM->GetEnemySlotLocation(this, HeroLoc)
+		: (HeroLoc - Dir * 165.0f);
+	FVector ToSlot = SlotLoc - GetActorLocation();
+	ToSlot.Z = 0.0f;
+	const float DistToSlot = ToSlot.Size();
 
-			FVector Diff = MyLoc - Other->GetActorLocation();
-			Diff.Z = 0.0f;
-			const float Dist = Diff.Size();
-			if (Dist < SeparationRadius)
-			{
-				if (Dist > KINDA_SMALL_NUMBER)
-				{
-					Separation += (Diff / Dist) * ((SeparationRadius - Dist) / SeparationRadius);
-				}
-				else
-				{
-					const float SideSign = (GetUniqueID() % 2 == 0) ? 1.0f : -1.0f;
-					Separation += FVector(0.0f, SideSign, 0.0f);
-				}
-			}
-		}
+	FVector MoveDir = FVector::ZeroVector;
+	float MoveSpeed = ChaseSpeed;
+	if (DistToSlot > 26.0f)
+	{
+		MoveDir = ToSlot.GetSafeNormal() + SepPush.GetSafeNormal() * 0.75f;
+		MoveSpeed = ChaseSpeed * 0.92f;
+	}
+	else
+	{
+		const float OrbitSign = (GetUniqueID() % 2 == 0) ? 1.0f : -1.0f;
+		const FVector Tangent = FVector(-Dir.Y, Dir.X, 0.0f) * OrbitSign;
+		MoveDir = Tangent + (ToSlot / 26.0f) * 0.6f + SepPush.GetSafeNormal() * 0.85f;
+		MoveSpeed = GM ? GM->CrowdConfig.CircleOrbitSpeed : 85.0f;
 	}
 
-	FVector MoveDir = (Dir + Separation * 1.4f);
 	MoveDir.Z = 0.0f;
 	MoveDir = MoveDir.GetSafeNormal();
+
 	if (MoveDir.IsNearlyZero())
 	{
-		MoveDir = Dir;
+		GetCharacterMovement()->StopMovementImmediately();
+		CurrentState = EEnemyState::Idle;
+		PlayStateFlipbook(IdleFlipbook, true);
+	}
+	else
+	{
+		CurrentState = EEnemyState::Chase;
+		GetCharacterMovement()->MaxFlySpeed = MoveSpeed;
+		AddMovementInput(MoveDir, 1.0f);
+		if (!GetController())
+		{
+			SetActorLocation(GetActorLocation() + MoveDir * MoveSpeed * DeltaTime, false);
+		}
+		PlayStateFlipbook(RunFlipbook, true);
 	}
 
-	CurrentState = EEnemyState::Chase;
-	GetCharacterMovement()->MaxFlySpeed = ChaseSpeed;
-	AddMovementInput(MoveDir, 1.0f);
-	if (!GetController())
+	if (GM)
 	{
-		SetActorLocation(GetActorLocation() + MoveDir * ChaseSpeed * DeltaTime, false);
+		const FVector Clamped = GM->ClampToArena(GetActorLocation());
+		if (!Clamped.Equals(GetActorLocation(), KINDA_SMALL_NUMBER))
+		{
+			SetActorLocation(Clamped, false);
+		}
 	}
-	PlayStateFlipbook(RunFlipbook, true);
 }
 
 float ANotebookEnemy::TakeDamage(
@@ -236,6 +328,8 @@ float ANotebookEnemy::TakeDamage(
 	if (Health <= 0.0f)
 	{
 		CurrentState = EEnemyState::Dead;
+		// KnockdownFlipbook falls backward behind facing direction, so face toward blast center to fall radially outward.
+		FaceDirection(-KnockbackDirection);
 		PlayStateFlipbook(KnockdownFlipbook, false);
 		Movement->MaxFlySpeed = 0.0f;
 		Movement->Velocity = FVector::ZeroVector;
@@ -246,6 +340,13 @@ float ANotebookEnemy::TakeDamage(
 		FVector FallenLocation = GetActorLocation();
 		FallenLocation.Z = 98.0f;
 		SetActorLocation(FallenLocation, false, nullptr, ETeleportType::TeleportPhysics);
+		if (UWorld* World = GetWorld())
+		{
+			if (ANotebookGameMode* GM = World->GetAuthGameMode<ANotebookGameMode>())
+			{
+				GM->UnregisterEnemy(this);
+			}
+		}
 		NotifyDeathToGameMode();
 		GetWorldTimerManager().SetTimer(
 			StateTimerHandle,
@@ -256,6 +357,13 @@ float ANotebookEnemy::TakeDamage(
 	}
 	else
 	{
+		if (UWorld* World = GetWorld())
+		{
+			if (ANotebookGameMode* GM = World->GetAuthGameMode<ANotebookGameMode>())
+			{
+				GM->ReleaseAttackToken(this);
+			}
+		}
 		CurrentState = EEnemyState::Knockdown;
 		PlayStateFlipbook(KnockdownFlipbook, false);
 		Movement->MaxFlySpeed = 500.0f;
@@ -295,12 +403,13 @@ void ANotebookEnemy::StartAttack(const FVector& Direction)
 {
 	bAttackOnCooldown = true;
 	CurrentState = EEnemyState::Attack;
+	AttackElapsed = 0.0f;
 	AttackDirection = Direction.GetSafeNormal2D();
 	PlayStateFlipbook(AttackFlipbook, false);
 
 	UCharacterMovementComponent* Movement = GetCharacterMovement();
 	Movement->MaxFlySpeed = FMath::Max(ChaseSpeed, AttackLungeSpeed);
-	Movement->Velocity = AttackDirection * AttackLungeSpeed;
+	Movement->Velocity = FVector::ZeroVector;
 
 	GetWorldTimerManager().SetTimer(
 		AttackHitTimerHandle,
@@ -330,7 +439,7 @@ void ANotebookEnemy::ApplyAttackHit()
 		return;
 	}
 
-	if (Hero->bIsInvulnerable || Hero->CurrentState == EHeroState::Dash)
+	if (Hero->bIsInvulnerable || Hero->CurrentState == EHeroState::Dash || Hero->IsAirborne())
 	{
 		return;
 	}
@@ -355,6 +464,14 @@ void ANotebookEnemy::FinishAttack()
 	GetCharacterMovement()->MaxFlySpeed = ChaseSpeed;
 	CurrentState = EEnemyState::Idle;
 	PlayStateFlipbook(IdleFlipbook, true);
+
+	if (UWorld* World = GetWorld())
+	{
+		if (ANotebookGameMode* GM = World->GetAuthGameMode<ANotebookGameMode>())
+		{
+			GM->ReleaseAttackToken(this);
+		}
+	}
 
 	GetWorldTimerManager().SetTimer(
 		AttackCooldownTimerHandle,

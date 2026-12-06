@@ -69,6 +69,7 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
 	void StartAttack(const FVector& Direction);
@@ -88,6 +89,7 @@ private:
 	FTimerHandle AttackCooldownTimerHandle;
 	FTimerHandle HitStopTimerHandle;
 	FVector AttackDirection = FVector::ZeroVector;
+	float AttackElapsed = 0.0f;
 	bool bAttackOnCooldown = false;
 	bool bDeathNotified = false;
 
